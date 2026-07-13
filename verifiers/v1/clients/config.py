@@ -12,14 +12,14 @@ import os
 from typing import Annotated, Literal
 from urllib.parse import urlparse
 
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 from pydantic import Field, model_validator
 from pydantic_config import BaseConfig
 from renderers import RendererConfig
 
 from verifiers.utils.client_utils import load_prime_config
 from verifiers.v1.clients.client import Client
-from verifiers.v1.clients.eval import EvalClient
+from verifiers.v1.clients.eval import DEFAULT_EVAL_MAX_RETRIES, EvalClient
 from verifiers.v1.clients.train import TrainClient
 
 DEFAULT_PRIME_INFERENCE_URL = "https://api.pinference.ai/api/v1"
@@ -34,6 +34,8 @@ class BaseClientConfig(BaseConfig):
     api_key_var: str = "PRIME_API_KEY"
     headers: dict[str, str] = Field(default_factory=dict)
     """Extra HTTP headers sent on every request."""
+    trust_env: bool = True
+    """Honor HTTP proxy and certificate environment variables."""
 
     @model_validator(mode="after")
     def apply_prime_config(self) -> "BaseClientConfig":
@@ -62,6 +64,8 @@ class EvalClientConfig(BaseClientConfig):
     """The default (eval): forward each request to a matching endpoint via `EvalClient`."""
 
     type: Literal["eval"] = "eval"
+    max_retries: int = Field(DEFAULT_EVAL_MAX_RETRIES, ge=0)
+    """Transient provider-call retries before an intercepted model turn is committed."""
 
 
 class TrainClientConfig(BaseClientConfig):
@@ -109,6 +113,7 @@ def build_async_openai(config: BaseClientConfig) -> AsyncOpenAI:
         base_url=config.base_url,
         api_key=resolve_api_key(config),
         default_headers=config.headers or None,
+        http_client=DefaultAsyncHttpxClient(trust_env=config.trust_env),
     )
 
 
@@ -122,6 +127,15 @@ def resolve_client(config: BaseClientConfig) -> Client:
             renderer_model_name=config.renderer_model_name,
         )
     # The proxy is a raw httpx forwarder; the dialect supplies the auth scheme + upstream path.
+    max_retries = (
+        config.max_retries
+        if isinstance(config, EvalClientConfig)
+        else DEFAULT_EVAL_MAX_RETRIES
+    )
     return EvalClient(
-        config.base_url, resolve_api_key(config), headers=config.headers or None
+        config.base_url,
+        resolve_api_key(config),
+        headers=config.headers or None,
+        max_retries=max_retries,
+        trust_env=config.trust_env,
     )

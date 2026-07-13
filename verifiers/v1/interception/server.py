@@ -32,10 +32,10 @@ from aiohttp import web
 from pydantic import TypeAdapter, ValidationError
 from pydantic_core import PydanticSerializationError, from_json, to_json
 
+from verifiers.v1 import graph
 from verifiers.v1.clients import ModelContext
 from verifiers.v1.dialects import DIALECTS, Dialect
 from verifiers.v1.dialects.base import is_sse_done_event
-from verifiers.v1 import graph
 from verifiers.v1.errors import (
     OverlongPromptError,
     RolloutError,
@@ -140,9 +140,9 @@ class RolloutSession:
     transparently to the harness."""
     opening: Messages | None = None
     """Cached opening `respond("")` messages for a no-prompt task. Computed once and re-injected on
-    every request until the first turn lands on the trace — so a retried opening request (e.g. the
-    harness SDK retrying a transient model 502, before any turn is recorded) never calls `respond`
-    twice and advances the simulator's queue past the opening."""
+    every request until the first turn lands on the trace, so a program that safely retries before
+    any turn is recorded never calls `respond` twice and advances the simulator's queue past the
+    opening."""
     error: "RolloutError | None" = None
     """The latest unresolved model-call failure. The harness only sees it as an HTTP error
     (and may swallow it, or exit non-zero), so the rollout re-raises this original error once the
@@ -279,8 +279,8 @@ class InterceptionServer:
         # and the trace prompt, so the model answers the user rather than an empty prompt. Guarded
         # to the opening (`num_turns == 0`), so a later program request (e.g. after a tool call)
         # never re-seeds. The opening `respond("")` is cached on the session and reused, so a
-        # retried opening request (e.g. the harness SDK retrying a transient model 502, before any
-        # turn is recorded) doesn't advance the simulator's queue and skip the opening turn. The
+        # retried opening request, before any turn is recorded, doesn't advance the simulator's
+        # queue and skip the opening turn. The
         # post-turn loop below then drives the remaining turns as usual.
         if (
             session.user is not None
@@ -347,8 +347,8 @@ class InterceptionServer:
                     )
                 return _completion_response(completion)
             except RolloutError as e:
-                # Stash the real cause; the rollout re-raises it after the harness returns. Relay
-                # the provider's status so the harness SDK retries 5xx/429 and not 4xx.
+                # Stash the real cause; the rollout re-raises it after the harness returns. Preserve
+                # the provider status for the program and trace diagnostics.
                 session.error = e
                 logger.warning(
                     "model call failed: id=%s %s: %s",

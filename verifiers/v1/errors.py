@@ -24,8 +24,6 @@ the boundary isn't already clear from it.
 import contextlib
 from collections.abc import AsyncIterator
 
-from openai import OpenAIError
-
 
 class RolloutError(Exception):
     """Base for a failure recorded onto the trace rather than crashing the rollout."""
@@ -33,9 +31,8 @@ class RolloutError(Exception):
 
 class ProviderError(RolloutError):
     """A model-provider call failed (transport, HTTP status, timeout, or malformed response).
-    `status_code` is the HTTP status surfaced to the harness so its SDK retries transient faults
-    (5xx/429/timeout) and not deterministic ones (4xx) — relayed from the provider, or chosen for a
-    transport fault."""
+    `status_code` is the status surfaced at the interception boundary for classification and
+    diagnostics — relayed from the provider, or chosen for a transport fault."""
 
     def __init__(self, message: str = "", *, status_code: int = 502) -> None:
         super().__init__(message)
@@ -106,7 +103,7 @@ _CONTEXT_LENGTH_PHRASES = (
 )
 
 
-def _provider_status(e: OpenAIError | str) -> int:
+def _provider_status(e: BaseException | str) -> int:
     """The HTTP status to surface for an SDK error: the provider's own for an HTTP status error, a
     retryable 5xx for a transport/timeout fault, else 502."""
     from openai import APIConnectionError, APIStatusError, APITimeoutError
@@ -121,13 +118,13 @@ def _provider_status(e: OpenAIError | str) -> int:
 
 
 def model_error(
-    e: OpenAIError | str, *, status_code: int | None = None
+    e: BaseException | str, *, status_code: int | None = None
 ) -> ProviderError:
     """Map a provider failure to our error type: an overlong prompt (a budget limit the interception
     server turns into a clean truncation) is told apart from any other provider call failure, which
-    becomes a plain `ProviderError`. `status_code` is the HTTP status surfaced to the harness (whose
-    SDK then retries 5xx/429/timeout and not 4xx); derived from an SDK error when not given. Accepts
-    an SDK error (the renderer) or the provider's raw error body (the httpx proxy)."""
+    becomes a plain `ProviderError`. `status_code` is the HTTP status surfaced to the harness;
+    derived from an SDK error when not given. Accepts an SDK/transport error (the renderer or proxy)
+    or the provider's raw error body."""
     # Some SDK errors stringify empty; fall back to the type so the message is never blank.
     text = str(e) or (type(e).__name__ if isinstance(e, BaseException) else "")
     if any(phrase in text.casefold() for phrase in _CONTEXT_LENGTH_PHRASES):

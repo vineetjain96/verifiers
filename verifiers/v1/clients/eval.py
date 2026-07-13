@@ -12,8 +12,8 @@ new wire format (incl. non-OpenAI providers like Anthropic) is just a new `Diale
 change. Endpoint config (base url, api key, billing headers) comes from the client config.
 """
 
-from collections.abc import Mapping
 import re
+from collections.abc import Callable, Mapping
 
 import httpx
 from pydantic import ValidationError
@@ -23,6 +23,7 @@ from verifiers.v1.clients.client import SESSION_ID_HEADER, Client, RelayReply
 from verifiers.v1.dialects import Dialect
 from verifiers.v1.errors import model_error
 from verifiers.v1.graph import PendingTurn
+from verifiers.v1.retries import retrying
 from verifiers.v1.types import Response, SamplingConfig
 
 # These fields describe the localhost request, its original bytes, or its connection. HTTPX
@@ -59,19 +60,41 @@ _BLOCKED_REQUEST_HEADERS = frozenset(
 )
 # Atomic so one CRLF cannot backtrack into two line endings and split an event mid-field.
 _SSE_EVENT_END = re.compile(rb"(?>\r\n|\r|\n){2}")
+_RETRYABLE_STATUS_CODES = frozenset({408, 409, 429})
+DEFAULT_EVAL_MAX_RETRIES = 2
+
+
+class _RetryableUpstreamError(Exception):
+    def __init__(self, status_code: int, text: str) -> None:
+        super().__init__(f"upstream {status_code}: {text}")
+        self.status_code = status_code
+
+
+class _RetryableMalformedResponse(Exception):
+    pass
+
+
+def _is_retryable_status(status_code: int) -> bool:
+    return status_code in _RETRYABLE_STATUS_CODES or status_code >= 500
 
 
 class EvalClient(Client):
     """Relay native JSON to the provider and parse a copy for the trace."""
 
     def __init__(
-        self, base_url: str, api_key: str, headers: dict[str, str] | None = None
+        self,
+        base_url: str,
+        api_key: str,
+        headers: dict[str, str] | None = None,
+        max_retries: int = DEFAULT_EVAL_MAX_RETRIES,
+        trust_env: bool = True,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         # Keep endpoint headers separate so they can override intercepted request headers before
         # the dialect's provider authentication is applied.
         self.headers = dict(headers or {})
+        self.max_retries = max_retries
         # No timeout: agentic completions are slow and the rollout timeout is the real backstop.
         # Build full URLs ourselves (base_url + dialect.upstream_path) rather than relying on
         # httpx base-url joining, which drops the base path for a leading-slash request path.
@@ -79,6 +102,7 @@ class EvalClient(Client):
         self.http = httpx.AsyncClient(
             timeout=None,
             limits=httpx.Limits(max_connections=128, max_keepalive_connections=20),
+            trust_env=trust_env,
         )
 
     async def get_response(
@@ -91,24 +115,19 @@ class EvalClient(Client):
         turn: PendingTurn | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> Response:
-        resp = await self._request(
+        def parse(resp: httpx.Response) -> Response:
+            raw = from_json(resp.content)
+            response = dialect.parse_response(dialect.validate_response(raw))
+            response.raw = raw
+            return response
+
+        response = await self._request(
             self.base_url + dialect.upstream_path,
             dialect.apply_overrides(body, model, sampling_args),
             self._headers(dialect, headers, session_id),
+            transform=parse,
         )
-        # A corrupted response (e.g. an HTML error page or a truncated body on a
-        # flaky tunnel) surfaces as a JSON parse failure or a schema validation
-        # failure — map these to a retryable 502 so the harness SDK retries the
-        # call instead of crashing the whole rollout on one bad response.
-        try:
-            raw = from_json(resp.content)
-            response = dialect.parse_response(dialect.validate_response(raw))
-        except (ValueError, ValidationError) as e:
-            raise model_error(
-                f"malformed upstream response: {type(e).__name__}: {e}",
-                status_code=502,
-            ) from e
-        response.raw = raw  # the program gets the provider's bytes back 1:1
+        assert isinstance(response, Response)
         return response
 
     def _headers(
@@ -142,34 +161,75 @@ class EvalClient(Client):
         headers: httpx.Headers,
         *,
         stream: bool = False,
-    ) -> httpx.Response:
+        transform: Callable[[httpx.Response], Response] | None = None,
+    ) -> httpx.Response | Response:
         headers.setdefault("content-type", "application/json")
-        request = self.http.build_request(
-            "POST",
-            url,
-            content=to_json(body, inf_nan_mode="null"),
-            headers=headers,
-        )
-        try:
+        content = to_json(body, inf_nan_mode="null")
+
+        async def send() -> httpx.Response | Response:
+            # Rebuild every attempt: a request whose transport failed may no longer be sendable.
+            request = self.http.build_request(
+                "POST",
+                url,
+                content=content,
+                headers=headers,
+            )
             response = await self.http.send(request, stream=stream)
-        except httpx.TimeoutException as e:
-            raise model_error(str(e), status_code=504) from e
-        except httpx.HTTPError as e:
-            raise model_error(str(e), status_code=503) from e
-        except ConnectionResetError as e:
-            raise model_error(str(e), status_code=503) from e
-        if not stream:
+            if not _is_retryable_status(response.status_code):
+                if stream:
+                    return response
+                try:
+                    response.raise_for_status()
+                    if transform is None:
+                        return response
+                    parsed = transform(response)
+                except (ValueError, ValidationError) as e:
+                    raise _RetryableMalformedResponse(f"{type(e).__name__}: {e}") from e
+                finally:
+                    await response.aclose()
+                return parsed
             try:
-                response.raise_for_status()
-            except httpx.HTTPStatusError as e:
-                # relay the provider's status (and body) so the harness SDK retries 5xx/429 and not
-                # 4xx; an empty/HTML body (e.g. a 404 from a base_url missing `/v1`) would otherwise
-                # make an information-free ProviderError
-                raise model_error(
-                    f"upstream {e.response.status_code}: {e.response.text}",
-                    status_code=e.response.status_code,
-                ) from e
+                raw = await response.aread() if stream else response.content
+                text = raw.decode("utf-8", errors="replace")
+            finally:
+                await response.aclose()
+            raise _RetryableUpstreamError(response.status_code, text)
+
+        try:
+            response = await retrying(
+                on=(
+                    httpx.TransportError,
+                    ConnectionResetError,
+                    _RetryableUpstreamError,
+                    _RetryableMalformedResponse,
+                ),
+                retries=self.max_retries,
+                label="eval provider request",
+            )(send)
+        except httpx.TimeoutException as e:
+            raise model_error(e, status_code=504) from e
+        except _RetryableUpstreamError as e:
+            raise model_error(str(e), status_code=e.status_code) from e
+        except _RetryableMalformedResponse as e:
+            raise model_error(
+                f"malformed upstream response: {e}", status_code=502
+            ) from e
+        except httpx.HTTPStatusError as e:
+            # Preserve the provider's status and body. An empty/HTML response (for example, a
+            # 404 from a base_url missing `/v1`) would otherwise make an information-free error.
+            raise model_error(
+                f"upstream {e.response.status_code}: {e.response.text}",
+                status_code=e.response.status_code,
+            ) from e
+        except httpx.TransportError as e:
+            raise model_error(e, status_code=503) from e
+        except httpx.HTTPError as e:
+            raise model_error(e, status_code=503) from e
+        except ConnectionResetError as e:
+            raise model_error(e, status_code=503) from e
+        if not stream:
             return response
+        assert isinstance(response, httpx.Response)
         if response.status_code < 400:
             return response
         try:

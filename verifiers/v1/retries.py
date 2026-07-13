@@ -1,12 +1,12 @@
-"""Whole-rollout retries (per-call model/runtime retries are owned by the SDKs, not us).
+"""Shared per-operation retry policy and opt-in whole-rollout retries.
 
-Transient model-call faults are retried by the harness's own SDK (the interception server is a
-faithful proxy — it relays the provider's status), and transient runtime faults by each runtime
-SDK (prime/modal); the framework adds targeted retries only where there's no SDK underneath (e.g.
-`open_tunnel`, via the shared `retrying()` policy). `RetryConfig` (on `EnvConfig.retries`) keeps one
-knob: whole-rollout retries. `run_with_retry` reruns an entire trajectory when its trace ends with a
-retryable error (matched by exception type name against include/exclude), accumulating each failed
-attempt's error onto the returned trace's `errors`; off by default.
+Model-call retries belong below the interception commit boundary: `EvalClient` uses `retrying()`
+around its provider transport, while harness-facing SDK retries stay disabled because replaying an
+already committed turn would fork the trace. Runtime SDKs own their transient retries; the framework
+uses the same helper where no SDK sits underneath (for example, `open_tunnel`). `RetryConfig` (on
+`EnvConfig.retries`) controls whole-rollout retries. `run_with_retry` reruns an entire trajectory
+when its trace ends with a retryable error (matched by exception type name against include/exclude),
+accumulating each failed attempt's error onto the returned trace's `errors`; off by default.
 """
 
 from __future__ import annotations
@@ -73,8 +73,8 @@ class RolloutRetryConfig(BaseConfig):
 
     max_retries: int = Field(0, ge=0)
     """Whole-rollout retries beyond the first attempt (0 = no retry, the default, N = up to N
-    retries). Off by default — the harness/runtime SDKs already retry transient per-call faults;
-    rerunning a whole trajectory is opt-in (set this, plus `include`/`exclude`)."""
+    retries). Per-call provider retries happen below the interception commit; rerunning a whole
+    trajectory remains an opt-in backstop (set this, plus `include`/`exclude`)."""
     include: list[str] = []
     """Only retry errors whose type is listed. Empty = retry anything not excluded."""
     exclude: list[str] = []
@@ -82,9 +82,8 @@ class RolloutRetryConfig(BaseConfig):
 
 
 class RetryConfig(BaseConfig):
-    """A rollout's retries. Per-call model/runtime retries are owned by the harness/runtime SDKs;
-    the framework keeps only whole-`rollout` retries (rerun the whole trajectory on a captured
-    retryable error)."""
+    """A rollout's whole-trajectory retry policy. Per-call retries are configured at the client or
+    runtime boundary that can safely replay the operation."""
 
     rollout: RolloutRetryConfig = RolloutRetryConfig()
     """Retries of the whole rollout, on a captured retryable error."""
